@@ -42,12 +42,15 @@ SCENE_HEAD_TOKENS = 200
 SCENE_TAIL_TOKENS = 88
 LABEL_MAP = {"False": 0, "None": 1, "True": 2}
 NUM_LABELS = 3
-DEFAULT_SEEDS = [42, 43, 44]
-DEFAULT_EPOCHS = 8
-DEFAULT_LR = 3e-5
-DEFAULT_BATCH_SIZE = 16
+# DEFAULT_SEEDS = [47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57]
+DEFAULT_SEEDS = [42, 43, 44, 45, 46]
+# DEFAULT_SEEDS = [42]
+DEFAULT_EPOCHS = 15
+DEFAULT_LR = 2e-5
+DEFAULT_BATCH_SIZE = 4
 DEFAULT_WEIGHT_DECAY = 0.01
 DEFAULT_WARMUP_RATIO = 0.1
+DEFAULT_PATIENCE=3
 
 
 class ConditionCheckDataset(Dataset):
@@ -72,14 +75,14 @@ class ConditionCheckDataset(Dataset):
             input_text,
             truncation=True,
             max_length=MAX_LENGTH,
-            padding="max_length",
-            return_tensors="pt",
+            padding=False,  # было "max_length"
+            return_tensors=None,  # было "pt"
         )
 
         return {
-            "input_ids": encoding["input_ids"].squeeze(0),
-            "attention_mask": encoding["attention_mask"].squeeze(0),
-            "labels": torch.tensor(label, dtype=torch.long),
+            "input_ids": encoding["input_ids"],  # list, не tensor
+            "attention_mask": encoding["attention_mask"],
+            "labels": label,  # int, не tensor
         }
 
 
@@ -108,7 +111,11 @@ def truncate_scene_in_input(input_str: str, tokenizer, max_scene_tokens: int = M
 
 
 def create_scene_grouped_split(df: pd.DataFrame, test_frac: float = 0.1, seed: int = 42) -> Dict[str, List[int]]:
-    """Create scene-grouped 90/10 split."""
+    """Create scene-grouped 90/10 split.
+
+    Returns dict with 'train_scenes' and 'test_scenes' (lists of scene_idx),
+    NOT row indices. This makes the split universal across all variants.
+    """
     df = df.copy()
     df["scene_idx"] = df["case_id"].str.extract(r"s(\d+)_").astype(int)
 
@@ -117,12 +124,10 @@ def create_scene_grouped_split(df: pd.DataFrame, test_frac: float = 0.1, seed: i
     rng.shuffle(unique_scenes)
 
     n_test = int(len(unique_scenes) * test_frac)
-    test_scenes = set(unique_scenes[:n_test])
+    test_scenes = unique_scenes[:n_test].tolist()
+    train_scenes = unique_scenes[n_test:].tolist()
 
-    train_idx = df[~df["scene_idx"].isin(test_scenes)].index.tolist()
-    test_idx = df[df["scene_idx"].isin(test_scenes)].index.tolist()
-
-    return {"train": train_idx, "test": test_idx}
+    return {"train_scenes": train_scenes, "test_scenes": test_scenes}
 
 
 def compute_class_weights(labels: np.ndarray) -> torch.Tensor:
@@ -144,9 +149,9 @@ def set_seed(seed: int):
 
 
 def train_one_seed(
-        train_df, test_df, tokenizer, seed, variant, input_col,
+        train_df, test_df, tokenizer, seed, variant, input_col, run_name,
         epochs=DEFAULT_EPOCHS, lr=DEFAULT_LR, batch_size=DEFAULT_BATCH_SIZE,
-        output_dir=None,
+        output_dir=None, patience=DEFAULT_PATIENCE
 ):
     print(f"\n{'=' * 60}")
     print(f"Seed {seed} | Variant {variant}")
@@ -154,7 +159,7 @@ def train_one_seed(
 
     set_seed(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    use_amp = device.type == "cuda"  # AMP: включаем только на GPU
+    use_amp = False  # DeBERTa-v3 unstable in fp16; keep full fp32 (checkpoint §6)
     print(f"Device: {device} | AMP: {use_amp}")
 
     # VRAM monitor
@@ -173,16 +178,18 @@ def train_one_seed(
     # AMP: num_workers + pin_memory для ускорения DataLoader
     train_dataset = ConditionCheckDataset(train_df, tokenizer, "input_truncated")
     test_dataset = ConditionCheckDataset(test_df, tokenizer, "input_truncated")
+    from transformers import DataCollatorWithPadding
+    collator = DataCollatorWithPadding(tokenizer, padding="longest", return_tensors="pt")
     train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True,
-                              num_workers=2, pin_memory=True)
+                              num_workers=2, pin_memory=True, collate_fn=collator)
     test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False,
-                             num_workers=2, pin_memory=True)
+                             num_workers=2, pin_memory=True, collate_fn=collator)
 
     # Model (float32 master weights — AMP сам приведёт к fp16 на forward)
     print(f"Loading model {MODEL_NAME}...")
     model = AutoModelForSequenceClassification.from_pretrained(
-        MODEL_NAME, num_labels=NUM_LABELS, torch_dtype=torch.float32,
-    ).to(device)
+        MODEL_NAME, num_labels=NUM_LABELS,
+    ).float().to(device)
 
     if torch.cuda.is_available():
         print(f"VRAM after model: {torch.cuda.memory_allocated() / 1e9:.2f}GB")
@@ -210,12 +217,11 @@ def train_one_seed(
 
     criterion = nn.CrossEntropyLoss(weight=class_weights)
 
-    # AMP: GradScaler для стабильности fp16
-    scaler = GradScaler("cuda", enabled=use_amp)
-
     print(f"Training for {epochs} epochs ({total_steps} steps)...")
     best_val_f1 = 0.0
     best_model_state = None
+    best_epoch = 0  # остановка, если 3 эпохи подряд нет улучшения
+    epochs_without_improvement = 0
 
     for epoch in range(epochs):
         model.train()
@@ -229,17 +235,12 @@ def train_one_seed(
 
             optimizer.zero_grad(set_to_none=True)  # AMP: быстрее, чем zero_grad()
 
-            # AMP: autocast для forward в fp16
-            with autocast("cuda", enabled=use_amp):
-                outputs = model(input_ids=input_ids, attention_mask=attention_mask)
-                loss = criterion(outputs.logits, labels)
+            outputs = model(input_ids=input_ids, attention_mask=attention_mask)
+            loss = criterion(outputs.logits, labels)
 
-            # AMP: scaler.scale + backward + step
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)  # AMP: защита от NaN
-            scaler.step(optimizer)
-            scaler.update()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
             scheduler.step()
 
             total_loss += loss.item()
@@ -261,9 +262,8 @@ def train_one_seed(
                 attention_mask = batch["attention_mask"].to(device, non_blocking=True)
                 labels = batch["labels"]
 
-                with autocast("cuda", enabled=use_amp):
-                    outputs = model(input_ids=input_ids, attention_mask=attention_mask)
-                logits = outputs.logits.float().cpu()  # AMP: .float() перед переносом на CPU
+                outputs = model(input_ids=input_ids, attention_mask=attention_mask)
+                logits = outputs.logits.detach().cpu().float()
                 preds = logits.argmax(dim=-1)
 
                 all_preds.extend(preds.numpy())
@@ -280,6 +280,16 @@ def train_one_seed(
         if macro_f1 > best_val_f1:
             best_val_f1 = macro_f1
             best_model_state = model.state_dict().copy()
+            best_epoch = epoch + 1
+            epochs_without_improvement = 0
+            print(f"  ✓ New best model (epoch {best_epoch})")
+        else:
+            epochs_without_improvement += 1
+            print(f"  ⚠ No improvement ({epochs_without_improvement}/{patience})")
+
+        if epochs_without_improvement >= patience:
+            print(f"Early stopping at epoch {epoch + 1}. Best epoch: {best_epoch}")
+            break
 
     # Save best model
     if output_dir and best_model_state is not None:
@@ -288,10 +298,10 @@ def train_one_seed(
         model_dir.mkdir(parents=True, exist_ok=True)
         model.save_pretrained(model_dir)
         tokenizer.save_pretrained(model_dir)
-        print(f"Saved best model to {model_dir}")
+        print(f"Saved best model from epoch {best_epoch} to {model_dir}")
 
     # Save predictions and logits
-    pred_dir = RESULTS_PREDICTIONS / variant
+    pred_dir = RESULTS_PREDICTIONS / run_name
     pred_dir.mkdir(parents=True, exist_ok=True)
 
     pred_df = test_df[["case_id", "label_id"]].copy()
@@ -307,7 +317,7 @@ def train_one_seed(
         "macro_f1": float(macro_f1),
         "best_val_f1": float(best_val_f1),
     }
-    metrics_dir = RESULTS_METRICS / variant
+    metrics_dir = RESULTS_METRICS / run_name
     metrics_dir.mkdir(parents=True, exist_ok=True)
     with open(metrics_dir / f"metrics_seed_{seed}.json", "w") as f:
         json.dump(metrics, f, indent=2)
@@ -326,18 +336,24 @@ def main():
     ap.add_argument("--epochs", type=int, default=DEFAULT_EPOCHS)
     ap.add_argument("--lr", type=float, default=DEFAULT_LR)
     ap.add_argument("--batch_size", type=int, default=DEFAULT_BATCH_SIZE)
+    ap.add_argument("--target", type=str, default="c4", choices=["c0", "c4"],
+                    help="Label source parquet (unified target). Default: c4.")
+    ap.add_argument("--patience", type=int, default=3)
     args = ap.parse_args()
 
-    # Determine input file
+    # Determine input file: labels come from --target (unified target), input column from --variant
+    target_file = DATA_PROCESSED / f"filtered_labeled_{args.target}.parquet"
     if args.input:
         input_file = Path(args.input)
+    elif target_file.exists():
+        input_file = target_file
     else:
-        input_file = DATA_PROCESSED / f"filtered_labeled_{args.variant}.parquet"
+        raise FileNotFoundError(f"Target file not found: {target_file}")
 
-    if not input_file.exists():
-        raise FileNotFoundError(f"Input file not found: {input_file}")
+    run_name = args.variant if args.target == args.variant else f"{args.variant}_t{args.target}"
 
     print(f"Loading data from {input_file}...")
+    print(f"[TARGET] labels={args.target} | input_col=input_{args.variant} | run_name={run_name}")
     df = pd.read_parquet(input_file)
     print(f"Loaded {len(df)} cases")
 
@@ -354,6 +370,13 @@ def main():
 
     print(f"Label distribution: {df['label_y'].value_counts().to_dict()}")
 
+    if args.target != args.variant:
+        assert "input_c0" in df.columns and f"input_{args.variant}" in df.columns, \
+            f"target parquet lacks input_{args.variant}"
+    print(f"[SANITY] rows after PARSE_ERROR drop: {len(df)}  "
+          f"PARSE_ERROR dropped: {n_parse_errors}  "
+          f"target={args.target}  variant={args.variant}")
+
     # Create or load split
     split_file = DATA_SPLITS / "extension_scene_grouped_split.json"
     if split_file.exists():
@@ -368,9 +391,17 @@ def main():
             json.dump(split, f, indent=2)
         print(f"Saved split to {split_file}")
 
-    train_df = df.iloc[split["train"]].reset_index(drop=True)
-    test_df = df.iloc[split["test"]].reset_index(drop=True)
+    # Extract scene_idx from case_id for filtering
+    df["scene_idx"] = df["case_id"].str.extract(r"s(\d+)_").astype(int)
+
+    train_scenes = set(split["train_scenes"])
+    test_scenes = set(split["test_scenes"])
+
+    train_df = df[df["scene_idx"].isin(train_scenes)].reset_index(drop=True)
+    test_df = df[df["scene_idx"].isin(test_scenes)].reset_index(drop=True)
+
     print(f"Train: {len(train_df)} | Test: {len(test_df)}")
+    print(f"Train scenes: {len(train_scenes)} | Test scenes: {len(test_scenes)}")
 
     # Load tokenizer
     print(f"Loading tokenizer {MODEL_NAME}...")
@@ -382,7 +413,7 @@ def main():
         raise ValueError(f"Column {input_col} not found in dataframe")
 
     # Train for each seed
-    output_dir = MODELS / f"deberta-v3-base-{args.variant}"
+    output_dir = MODELS / f"deberta-v3-base-{run_name}"
     output_dir.mkdir(parents=True, exist_ok=True)
 
     results = []
@@ -394,10 +425,12 @@ def main():
             seed=seed,
             variant=args.variant,
             input_col=input_col,
+            run_name=run_name,
             epochs=args.epochs,
             lr=args.lr,
             batch_size=args.batch_size,
             output_dir=output_dir,
+            patience=args.patience
         )
         results.append({"seed": seed, "macro_f1": macro_f1})
 
@@ -420,7 +453,7 @@ def main():
         "mean_macro_f1": float(mean_f1),
         "std_macro_f1": float(std_f1),
     }
-    summary_file = RESULTS_METRICS / args.variant / "summary.json"
+    summary_file = RESULTS_METRICS / run_name / "summary.json"
     with open(summary_file, "w") as f:
         json.dump(summary, f, indent=2)
     print(f"Saved summary to {summary_file}")
