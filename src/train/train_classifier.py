@@ -50,7 +50,7 @@ DEFAULT_LR = 2e-5
 DEFAULT_BATCH_SIZE = 4
 DEFAULT_WEIGHT_DECAY = 0.01
 DEFAULT_WARMUP_RATIO = 0.1
-DEFAULT_PATIENCE=3
+DEFAULT_PATIENCE=15
 
 
 class ConditionCheckDataset(Dataset):
@@ -151,7 +151,7 @@ def set_seed(seed: int):
 def train_one_seed(
         train_df, test_df, tokenizer, seed, variant, input_col, run_name,
         epochs=DEFAULT_EPOCHS, lr=DEFAULT_LR, batch_size=DEFAULT_BATCH_SIZE,
-        output_dir=None, patience=DEFAULT_PATIENCE
+        output_dir=None, resume_from=None, patience=DEFAULT_PATIENCE            # ← NEW
 ):
     print(f"\n{'=' * 60}")
     print(f"Seed {seed} | Variant {variant}")
@@ -186,10 +186,16 @@ def train_one_seed(
                              num_workers=2, pin_memory=True, collate_fn=collator)
 
     # Model (float32 master weights — AMP сам приведёт к fp16 на forward)
-    print(f"Loading model {MODEL_NAME}...")
-    model = AutoModelForSequenceClassification.from_pretrained(
-        MODEL_NAME, num_labels=NUM_LABELS,
-    ).float().to(device)
+    if resume_from and Path(resume_from).exists():
+        print(f"[RESUME] loading weights from {resume_from}")
+        model = AutoModelForSequenceClassification.from_pretrained(
+            resume_from, num_labels=NUM_LABELS,
+        ).float().to(device)
+    else:
+        print(f"Loading model {MODEL_NAME}...")
+        model = AutoModelForSequenceClassification.from_pretrained(
+            MODEL_NAME, num_labels=NUM_LABELS,
+        ).float().to(device)
 
     if torch.cuda.is_available():
         print(f"VRAM after model: {torch.cuda.memory_allocated() / 1e9:.2f}GB")
@@ -339,6 +345,8 @@ def main():
     ap.add_argument("--target", type=str, default="c4", choices=["c0", "c4"],
                     help="Label source parquet (unified target). Default: c4.")
     ap.add_argument("--patience", type=int, default=3)
+    ap.add_argument("--resume_from", type=str, default=None,
+                    help="Seed dir (models/deberta-v3-base-c4/seed_42) or parent dir (all seeds).")
     args = ap.parse_args()
 
     # Determine input file: labels come from --target (unified target), input column from --variant
@@ -416,6 +424,17 @@ def main():
     output_dir = MODELS / f"deberta-v3-base-{run_name}"
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    def _resolve_resume(base_path, seed):
+        if base_path is None:
+            return None
+        p = Path(base_path)
+        if (p / f"seed_{seed}").exists():
+            return str(p / f"seed_{seed}")
+        if p.name == f"seed_{seed}" and p.exists():
+            return str(p)
+        print(f"[WARN] resume path not found for seed {seed}: {p}")
+        return None
+
     results = []
     for seed in args.seeds:
         macro_f1 = train_one_seed(
@@ -430,7 +449,7 @@ def main():
             lr=args.lr,
             batch_size=args.batch_size,
             output_dir=output_dir,
-            patience=args.patience
+            resume_from=_resolve_resume(args.resume_from, seed),   # ← NEW
         )
         results.append({"seed": seed, "macro_f1": macro_f1})
 
