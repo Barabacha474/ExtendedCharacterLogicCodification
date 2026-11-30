@@ -47,7 +47,7 @@ DEFAULT_SEEDS = [42, 43, 44, 45, 46]
 # DEFAULT_SEEDS = [42]
 DEFAULT_EPOCHS = 15
 DEFAULT_LR = 2e-5
-DEFAULT_BATCH_SIZE = 4
+DEFAULT_BATCH_SIZE = 6
 DEFAULT_WEIGHT_DECAY = 0.01
 DEFAULT_WARMUP_RATIO = 0.1
 DEFAULT_PATIENCE=15
@@ -285,7 +285,8 @@ def train_one_seed(
 
         if macro_f1 > best_val_f1:
             best_val_f1 = macro_f1
-            best_model_state = model.state_dict().copy()
+            best_model_state = {k: v.detach().clone().cpu()
+                                for k, v in model.state_dict().items()}
             best_epoch = epoch + 1
             epochs_without_improvement = 0
             print(f"  ✓ New best model (epoch {best_epoch})")
@@ -305,6 +306,27 @@ def train_one_seed(
         model.save_pretrained(model_dir)
         tokenizer.save_pretrained(model_dir)
         print(f"Saved best model from epoch {best_epoch} to {model_dir}")
+
+    # Re-evaluate with best weights so predictions reflect the saved model
+    if best_model_state is not None:
+        model.eval()
+        all_preds, all_labels, all_logits = [], [], []
+        with torch.no_grad():
+            for batch in test_loader:
+                input_ids = batch["input_ids"].to(device, non_blocking=True)
+                attention_mask = batch["attention_mask"].to(device, non_blocking=True)
+                labels = batch["labels"]
+                outputs = model(input_ids=input_ids, attention_mask=attention_mask)
+                logits = outputs.logits.detach().cpu().float()
+                preds = logits.argmax(dim=-1)
+                all_preds.extend(preds.numpy())
+                all_labels.extend(labels.numpy())
+                all_logits.extend(logits.numpy())
+        all_preds, all_labels, all_logits = map(np.array, (all_preds, all_labels, all_logits))
+        from sklearn.metrics import f1_score
+        macro_f1_best = f1_score(all_labels, all_preds, average="macro")
+        print(f"[RE-EVAL] best-epoch Macro-F1 = {macro_f1_best:.4f} (was {macro_f1:.4f} at last epoch)")
+        macro_f1 = macro_f1_best
 
     # Save predictions and logits
     pred_dir = RESULTS_PREDICTIONS / run_name
